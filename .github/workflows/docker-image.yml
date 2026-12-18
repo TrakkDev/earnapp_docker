@@ -4,18 +4,94 @@ on:
   push:
     tags:
       - '*'
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  check-base:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      new_tag: ${{ steps.bump.outputs.new_tag }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Check ubuntu:26.10 digest on Docker Hub
+        id: digest
+        run: |
+          set -euo pipefail
+          TOKEN=$(curl -fsSL "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/ubuntu:pull" | jq -r '.token')
+          REMOTE_DIGEST=$(curl -fsSL -H "Authorization: Bearer ${TOKEN}" \
+            -H "Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json" \
+            --head "https://registry-1.docker.io/v2/library/ubuntu/manifests/26.10" \
+            | tr -d '\r' | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}')
+
+          if [ -z "$REMOTE_DIGEST" ]; then
+            echo "Impossible de récupérer le digest distant" >&2
+            exit 1
+          fi
+
+          LOCAL_DIGEST=$(cat .ubuntu-digest 2>/dev/null || true)
+          echo "remote=${REMOTE_DIGEST}" >> "$GITHUB_OUTPUT"
+
+          if [ "$REMOTE_DIGEST" != "$LOCAL_DIGEST" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Bump tag and push digest
+        id: bump
+        if: steps.digest.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          echo "${{ steps.digest.outputs.remote }}" > .ubuntu-digest
+
+          LATEST_TAG=$(git tag -l 'v*' --sort=-v:refname | head -n1 || true)
+          if [ -z "$LATEST_TAG" ]; then
+            NEXT_TAG="v0.1.0"
+          else
+            CLEAN="${LATEST_TAG#v}"
+            MAJOR=$(echo "$CLEAN" | cut -d. -f1)
+            MINOR=$(echo "$CLEAN" | cut -d. -f2)
+            PATCH=$(echo "$CLEAN" | cut -d. -f3)
+            NEXT_TAG="v${MAJOR}.${MINOR}.$((PATCH + 1))"
+          fi
+
+          git add .ubuntu-digest
+          git commit -m "chore(base): bump ubuntu:26.10 digest to ${NEXT_TAG}"
+          git tag -a "$NEXT_TAG" -m "Base image update (${NEXT_TAG})"
+          git push origin HEAD:main
+          git push origin "$NEXT_TAG"
+          echo "new_tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: check-base
+    if: >-
+      always() &&
+      (
+        github.event_name == 'push' ||
+        (needs.check-base.result == 'success' && needs.check-base.outputs.new_tag != '')
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.check-base.outputs.new_tag || github.ref }}
 
       - name: Login to Docker Hub
         uses: docker/login-action@v4
@@ -28,7 +104,11 @@ jobs:
 
       - name: Set image tag and version
         run: |
-          TAG="${GITHUB_REF#refs/tags/}"
+          if [ -n "${{ needs.check-base.outputs.new_tag }}" ]; then
+            TAG="${{ needs.check-base.outputs.new_tag }}"
+          else
+            TAG="${GITHUB_REF#refs/tags/}"
+          fi
           echo "VERSION=${TAG}" >> $GITHUB_ENV
           echo "TAG_NAME=trakkdev/earnapp:${TAG}" >> $GITHUB_ENV
 
@@ -50,4 +130,5 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.VERSION }}
           generate_release_notes: true
