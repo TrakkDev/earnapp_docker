@@ -6,7 +6,7 @@ on:
       - '*'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -26,9 +26,10 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Set image tag
+      - name: Set image tag and version
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
+          echo "VERSION=${TAG}" >> $GITHUB_ENV
           echo "TAG_NAME=trakkdev/earnapp:${TAG}" >> $GITHUB_ENV
 
       - name: Build and push
@@ -37,8 +38,16 @@ jobs:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64,linux/arm/v7,linux/arm64,linux/ppc64le
+          build-args: |
+            APP_VERSION=${{ env.VERSION }}
+            GITHUB_REPO=${{ github.repository }}
           push: true
           provenance: false
           tags: |
             ${{ env.TAG_NAME }}
             trakkdev/earnapp:latest
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
